@@ -1,0 +1,125 @@
+# pixel-island
+
+A Dynamic Island for Android that is *invisible when idle*. No permanent
+overlay: a black lozenge grows out of the camera cutout when something is
+happening, and retracts to nothing when it isn't.
+
+Built and tested on a Pixel 7 Pro (Android 17). Personal, sideloaded — see
+[Caveats](#caveats) before installing.
+
+**What it shows**, in priority order:
+
+| Track | Behaviour |
+|---|---|
+| Notification | Auto-expands so it can be read, then hands back. Inline reply supported. |
+| Timer | Live countdown mirrored from the Clock app. Dominant over music. |
+| Music | Source app's icon + play state; expand for transport controls. |
+
+Timer and music coexist: expand and swipe horizontally between them. Leaving
+the expanded view returns to the countdown.
+
+## Modules
+- `app/` — the island. Foreground service + notification listener + overlay.
+- `cannon/` — QA stub that posts every notification shape, including
+  `RemoteInput` (which `adb shell cmd notification post` can't produce).
+- `stubs/` — compile-only shims for `@SystemApi` classes (see below).
+- `qa/` — emulator rig and test scripts.
+
+## Setup
+```bash
+./gradlew assembleDebug
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+qa/grant.sh                 # overlay + notification-listener grants over adb
+qa/make-permanent.sh        # island replaces system heads-up banners
+```
+Or launch the app and grant the two permissions by hand.
+
+## The timer
+Mirrors the Clock app rather than owning a timer, so "Hey Google, set a timer
+for 10 minutes" works and the island can never disagree with the real one.
+Pause / Add 1 min / Stop fire Clock's own notification actions.
+
+Google Clock makes this harder than it looks: its timer notification has
+`title=null`, `text=null`, no chronometer extras, and a custom RemoteViews
+layout. The countdown is only readable from an undocumented debug string it
+puts in `sortKey`:
+
+```
+1 8|↺354|RUNNING|▶16:22:27.400|Σ0:02:30|Δ0:00:03|⏳0:02:27
+```
+
+`⏳` is the remaining time *at post time*, anchored by `notification.when`, so
+the island counts down locally without the app re-posting. That parsing is
+Clock-specific and could break on an update, so there is a generic fallback
+that reads a counting-down `Chronometer` out of the notification's RemoteViews.
+
+## Replacing the system notification
+`qa/make-permanent.sh` sets `heads_up_notifications_enabled 0`, making the
+island the only popup. Notifications still land in the shade — nothing is
+cancelled, so a missed peek is never a lost message.
+
+Why not the "proper" API: `NotificationAssistantService.onNotificationEnqueued()`
+can demote importance to suppress a banner, but Android reserves the assistant
+slot for system apps. `cmd notification allow_assistant` silently refuses a
+sideloaded package (verified on Android 17 — the approved assistant stays
+Google's AiAi and the service never binds). `stubs/` and `IslandAssistant.kt`
+remain in the tree in case that ever opens up.
+
+This also fixes tap-over-apps: system heads-up banners draw *above*
+`TYPE_APPLICATION_OVERLAY`, so while they existed they stole both the pixels
+and the touch whenever an app was foreground.
+
+## Caveats
+- **`QUERY_ALL_PACKAGES`** is required to resolve app icons for apps that
+  aren't installed yet. It is Play-restricted; this app is sideloaded.
+- **`heads_up_notifications_enabled 0` is global**, affecting every app.
+  Revert with `adb shell settings put global heads_up_notifications_enabled 1`.
+- Sensitive Settings screens suppress all app overlays (tapjacking
+  protection), so the island won't appear there. That is the OS working.
+
+## Hard-won findings
+- The status bar window sits **above** app overlays in z-order and eats every
+  touch in its strip. The pill must hang a lip below it; that lip is the only
+  tappable part. (Same reason iOS's island hangs below the notch.) The visible
+  shape is drawn thin while the window stays taller — draw thin, listen tall.
+- **`ComposeView` is a `ViewGroup`**, so its child consumes touches and an
+  `OnTouchListener` on it never runs. Tap-to-expand rode on Compose's
+  `clickable`, which doesn't exist until first composition — an intermittent
+  dead tap. `TapCatcher` intercepts DOWN above Compose in collapsed states;
+  ViewTree owners must be set on that **root** view or Compose crashes.
+- A window must be focusable for inline reply, but a focusable window stops
+  receiving `ACTION_OUTSIDE`, and predictive back means the BACK key may never
+  arrive — which left the expanded card with no way to dismiss. It now only
+  takes focus when there is actually a reply field.
+- App icons need `QUERY_ALL_PACKAGES`; package visibility filtering makes
+  `getApplicationIcon()` throw for every other app.
+- `MediaSessionManager.getActiveSessions()` returns sessions in **priority**
+  order, not playback order — `firstOrNull()` latches whatever is on top, so
+  music only appeared while its app was foreground. Select on `STATE_PLAYING`.
+- A `NotificationListenerService` only sees notifications posted **after** it
+  connects, and it binds before the service that consumes them. Replay
+  `activeNotifications` on connect *and* replay the last value when a sink
+  attaches, or a timer running through a reboot is invisible.
+- Notifications from `android`/SystemUI (ANR dialogs, ranker groups) must be
+  filtered or every system hiccup becomes an island.
+
+## QA
+```bash
+qa/qa-up.sh                 # headless AVD (--gui for a window)
+qa/notif-uat.sh             # notification matrix across 7 foreground apps
+qa/notif-matrix.sh          # shell-postable notification shapes
+qa/cutout-flip.sh           # prove pill geometry follows any cutout
+qa/qa-down.sh
+```
+`adb shell settings put global island_peek_ms 20000` slows the peek for
+scripted taps (`settings delete` restores the 4s default).
+
+Emulator QA covers correctness; feel — springs, shaders, timing — only means
+anything on real hardware. The bundled `qa/docker-compose.yml` is kept for
+reference but its emulator wedges on Linux 6.18; the host SDK emulator
+replaces it.
+
+## Not done yet
+AGSL metaball morph, album art, call Answer/Decline buttons, multiple
+simultaneous timers, `FLAG_PROMOTED_ONGOING` (API 36) filtering.
+Timer-expiry "Stop" is implemented but not yet verified live.

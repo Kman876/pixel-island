@@ -1,0 +1,15 @@
+# Build output
+build/
+.gradle/
+.kotlin/
+*.apk
+*.aab
+captures/
+
+# Machine-specific: Gradle regenerates this, and it contains a local SDK path
+local.properties
+
+# IDE
+.idea/
+*.iml
+.DS_Store

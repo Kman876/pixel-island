@@ -1,0 +1,22 @@
+services:
+  emulator:
+    image: budtmo/docker-android:emulator_14.0
+    container_name: island-qa-emu
+    privileged: false
+    devices:
+      - /dev/kvm
+    security_opt:
+      - seccomp=unconfined
+    group_add:
+      - "993" # kvm group on host; kaif is not a member, container user needs it
+    environment:
+      EMULATOR_DEVICE: "Nexus 5"
+      WEB_VNC: "true"
+      # DEAD ON THIS HOST: qemu wedges+crashes on the 6.18 kernel in every config.
+      # Kept for reference; use qa-up.sh (host SDK emulator) instead.
+      EMULATOR_ADDITIONAL_ARGS: "-no-metrics -cores 2 -memory 2048 -no-snapshot -no-window"
+    ports:
+      - "6081:6080" # noVNC web UI (6080 on host is taken by ubuntu-brave)
+      - "5555:5555" # adb over TCP
+    mem_limit: 4g
+    shm_size: 1g
