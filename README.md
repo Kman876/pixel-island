@@ -95,7 +95,13 @@ and the touch whenever an app was foreground.
   `getApplicationIcon()` throw for every other app.
 - `MediaSessionManager.getActiveSessions()` returns sessions in **priority**
   order, not playback order — `firstOrNull()` latches whatever is on top, so
-  music only appeared while its app was foreground. Select on `STATE_PLAYING`.
+  music only appeared while its app was foreground. Selecting on `STATE_PLAYING`
+  fixes that but overshoots: the island then vanishes the moment you pause,
+  deleting the very transport controls you just used. Neither "any session" nor
+  "playing right now" is the question — it is **"have I heard this session
+  play"**. Track the sessions seen playing; keep the newest one while it is
+  merely `PAUSED`; drop it on `STOPPED`/`NONE` or when the session dies, which
+  is what swiping the app away actually produces.
 - A `NotificationListenerService` only sees notifications posted **after** it
   connects, and it binds before the service that consumes them. Replay
   `activeNotifications` on connect *and* replay the last value when a sink
