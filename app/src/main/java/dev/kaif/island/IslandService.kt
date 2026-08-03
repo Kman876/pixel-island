@@ -1,5 +1,6 @@
 package dev.kaif.island
 
+import android.app.ActivityOptions
 import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
@@ -11,6 +12,9 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.hardware.display.DisplayManager
+import android.view.Display
+import android.view.Surface
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -28,8 +32,8 @@ import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 /** How the island is shown. WHAT it shows is decided by track priority. */
 enum class IslandMode { HIDDEN, COLLAPSED, EXPANDED }
 
-/** Which track owns the collapsed pill. Timer outranks media by design. */
-enum class Track { NOTIF, TIMER, MEDIA }
+/** Which track owns the collapsed pill. Timer outranks torch outranks media. */
+enum class Track { CHARGE, NOTIF, TIMER, TORCH, MEDIA }
 
 /**
  * Owns the overlay window. Invisible-when-idle is literal: in HIDDEN there is
@@ -52,6 +56,23 @@ class IslandService : Service() {
     private val tick = mutableStateOf(0L)
     private val initialPage = mutableStateOf(0)
     private val cutout = mutableStateOf<Rect?>(null)
+
+    /**
+     * Display rotation, so the pill can stay welded to the camera.
+     *
+     * The overlay lives in the display's rotated coordinate space, so in
+     * landscape `TOP|CENTER_HORIZONTAL` is the long edge — nowhere near the
+     * lens. The camera edge moves to the left at ROTATION_90 and to the right
+     * at ROTATION_270, and the pill has to follow it.
+     */
+    private val displayRotation = mutableStateOf(Surface.ROTATION_0)
+
+    private fun currentRotation(): Int =
+        getSystemService(DisplayManager::class.java)
+            ?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: Surface.ROTATION_0
+
+    private fun isLandscape() =
+        displayRotation.value == Surface.ROTATION_90 || displayRotation.value == Surface.ROTATION_270
     // Seeded from resources: insets only arrive after the first window is added,
     // so without this the very first pill would size itself from zero.
     private val statusBarPx by lazy {
@@ -60,6 +81,11 @@ class IslandService : Service() {
     }
     private val media = mutableStateOf<MediaInfo?>(null)
     private var mediaWatcher: MediaWatcher? = null
+    private val torch = mutableStateOf<TorchInfo?>(null)
+    private var torchWatcher: TorchWatcher? = null
+    // Transient, like a notification: announces the cable going in, then leaves
+    private val charge = mutableStateOf<ChargeInfo?>(null)
+    private var chargeWatcher: ChargeWatcher? = null
 
     // Expanded times out to the pill, not to nothing, while a track is ongoing
     private val retract = Runnable { collapse() }
@@ -90,12 +116,57 @@ class IslandService : Service() {
         mediaWatcher = MediaWatcher(this) { info ->
             handler.post { media.value = info; reconcile() }
         }.also { it.start() }
+        displayRotation.value = currentRotation()
+        getSystemService(DisplayManager::class.java)
+            ?.registerDisplayListener(displayListener, handler)
+        torchWatcher = TorchWatcher(this) { info ->
+            handler.post { torch.value = info; reconcile() }
+        }.also { it.start() }
+        chargeWatcher = ChargeWatcher(this) { info ->
+            handler.post { showCharging(info) }
+        }.also { it.start() }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int) = START_STICKY
 
+    /**
+     * Rotation moves the camera to a different edge, so the window has to be
+     * re-laid-out.
+     *
+     * `Service.onConfigurationChanged` is NOT enough: verified on device, it
+     * never fired while the display went to ROTATION_90 behind a rotation-locked
+     * launcher. The display itself is the thing that actually rotated, so watch
+     * the display.
+     */
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = Unit
+        override fun onDisplayRemoved(displayId: Int) = Unit
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId != Display.DEFAULT_DISPLAY) return
+            handler.post { applyRotation() }
+        }
+    }
+
+    private fun applyRotation() {
+        val r = currentRotation()
+        if (r == displayRotation.value) return
+        displayRotation.value = r
+        Log.i(TAG, "rotation=$r landscape=${isLandscape()}")
+        val v = view ?: return
+        val params = when (mode) {
+            IslandMode.EXPANDED -> expandedParams()
+            IslandMode.COLLAPSED -> collapsedParams()
+            IslandMode.HIDDEN -> return
+        }
+        runCatching { wm.updateViewLayout(v, params) }
+    }
+
     override fun onDestroy() {
         mediaWatcher?.stop()
+        torchWatcher?.stop()
+        chargeWatcher?.stop()
+        getSystemService(DisplayManager::class.java)
+            ?.unregisterDisplayListener(displayListener)
         IslandBus.sink = null
         IslandBus.timerSink = null
         stopTicking()
@@ -108,11 +179,16 @@ class IslandService : Service() {
 
     /**
      * Collapsed priority: a transient notification interrupts anything; then the
-     * timer (dominant over music, as specified); then media.
+     * timer (dominant over music, as specified); then the torch; then media.
+     *
+     * The torch sits above media because a light left burning costs battery and
+     * is easy to forget, while a music glyph you can't see changes nothing.
      */
     private fun collapsedTrack(): Track? = when {
+        charge.value != null -> Track.CHARGE
         current.value != null -> Track.NOTIF
         timer.value != null -> Track.TIMER
+        torch.value != null -> Track.TORCH
         media.value != null -> Track.MEDIA
         else -> null
     }
@@ -120,6 +196,7 @@ class IslandService : Service() {
     /** Ongoing tracks are the pages of the expanded pager, in priority order. */
     private fun ongoingTracks(): List<Track> = buildList {
         if (timer.value != null) add(Track.TIMER)
+        if (torch.value != null) add(Track.TORCH)
         if (media.value != null) add(Track.MEDIA)
     }
 
@@ -146,12 +223,35 @@ class IslandService : Service() {
         handler.postDelayed(retract, peekMs())
     }
 
+    /**
+     * The cable went in. Peek a full-width pill, then hand straight back —
+     * collapse() clears the transient and falls to whatever track is ongoing.
+     *
+     * The pill does not hide the clock or battery: the status bar draws above
+     * overlays, and blanking it needs a signature permission. Instead the pill
+     * spans the strip with its own content CENTRED, leaving the ends free, so
+     * the system icons land inside the lozenge and it reads as one object.
+     */
+    private fun showCharging(info: ChargeInfo) {
+        if (gated()) return
+        Log.i(TAG, "showCharging(${info.percent}%)")
+        charge.value = info
+        mode = IslandMode.COLLAPSED
+        uiMode.value = mode
+        uiTrack.value = Track.CHARGE
+        addWindow(chargeParams())
+        handler.removeCallbacks(retract)
+        handler.postDelayed(retract, peekMs())
+    }
+
     private fun showCollapsed(track: Track) {
         Log.i(TAG, "showCollapsed($track) from mode=$mode")
         mode = IslandMode.COLLAPSED
         uiMode.value = mode
         uiTrack.value = track
-        addWindow(collapsedParams())
+        // reconcile() can route here too, so the wide geometry lives with the
+        // track rather than only on the showCharging() path
+        addWindow(if (track == Track.CHARGE) chargeParams() else collapsedParams())
         startTickingIfNeeded()
     }
 
@@ -174,6 +274,7 @@ class IslandService : Service() {
     private fun collapse() {
         handler.removeCallbacks(retract)
         current.value = null
+        charge.value = null
         val track = collapsedTrack()
         if (track == null) { hide(); return }
         showCollapsed(track)
@@ -182,6 +283,7 @@ class IslandService : Service() {
     private fun hide() {
         Log.i(TAG, "hide(), mode=$mode")
         handler.removeCallbacks(retract)
+        charge.value = null
         stopTicking()
         removeWindow()
         mode = IslandMode.HIDDEN
@@ -277,10 +379,15 @@ class IslandService : Service() {
                     cutout = cutout,
                     statusBarPx = statusBarPx,
                     media = media,
+                    torch = torch,
+                    charge = charge,
+                    rotation = displayRotation,
+                    onTorchLevel = { lvl -> torchWatcher?.setLevel(lvl) },
+                    onTorchOff = { torchWatcher?.turnOff() },
                     onTapPill = { expand() },
                     onCollapse = { collapse() },
                     onDismiss = { hide() },
-                    onOpen = { current.value?.contentIntent?.send(); hide() },
+                    onOpen = { openNotification() },
                 )
             }
         }
@@ -317,7 +424,13 @@ class IslandService : Service() {
     private fun baseParams() = WindowManager.LayoutParams().apply {
         type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         format = PixelFormat.TRANSLUCENT
-        gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+        // Follow the lens: it is on the left edge at ROTATION_90 and the right
+        // edge at ROTATION_270, and centred along that edge either way.
+        gravity = when (displayRotation.value) {
+            Surface.ROTATION_90 -> Gravity.LEFT or Gravity.CENTER_VERTICAL
+            Surface.ROTATION_270 -> Gravity.RIGHT or Gravity.CENTER_VERTICAL
+            else -> Gravity.TOP or Gravity.CENTER_HORIZONTAL
+        }
         y = 0
         flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
             WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH or
@@ -337,18 +450,77 @@ class IslandService : Service() {
      */
     private fun windowHeightPx() = statusBarPx.value + dp(TAP_LIP_DP)
 
+    /**
+     * Fire the notification's own contentIntent — the thing that opens the app
+     * at the message you tapped.
+     *
+     * A bare `send()` does nothing here: this is a background service, and
+     * Android blocks background activity launches. Foreground-service status is
+     * not an exemption. The launch has to opt in explicitly, exactly as SystemUI
+     * does (its own sends carry `pendingIntent.backgroundActivityAllowed`).
+     *
+     * The island is only dismissed once the send actually succeeds, so a
+     * rejected launch doesn't silently eat the notification too — which is how
+     * this failed before: no app, no island, no error.
+     */
+    private fun openNotification() {
+        val pi = current.value?.contentIntent
+        if (pi == null) { Log.w(TAG, "open: no contentIntent"); return }
+        val opts = ActivityOptions.makeBasic()
+            .setPendingIntentBackgroundActivityStartMode(
+                ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+            )
+        val sent = runCatching {
+            pi.send(this, 0, null, null, null, null, opts.toBundle())
+        }
+        sent.onFailure { e ->
+            // Cancelled between render and tap: the notification is already gone
+            Log.w(TAG, "open: send failed (${e.javaClass.simpleName})")
+        }
+        if (sent.isSuccess) {
+            Log.i(TAG, "open: launched ${current.value?.pkg}")
+            hide()
+        }
+    }
+
+    /**
+     * Length of the lozenge along the camera edge.
+     *
+     * Was capped at 130dp to limit the overlap with status-bar notification
+     * icons. qa/declutter.sh removes those icons entirely, so the whole strip is
+     * free and the pill can be sized for looks alone: wide enough that the
+     * cutout sits inside a lozenge instead of hugging its edges.
+     */
+    private fun pillLengthPx() = dp(190)
+
     private fun collapsedParams() = baseParams().apply {
-        // 130dp against a ~75dp height gives a lozenge rather than a squircle.
-        // Slightly wider than the icon-free gap (~105dp); that overlap is the
-        // cost of the shape reading as a pill.
-        width = dp(130)
         // Window must equal the drawn pill exactly — slack becomes an invisible
-        // touch trap that swallows taps and does nothing
+        // touch trap that swallows taps and does nothing. In landscape that
+        // means swapping BOTH axes, not just the gravity.
+        if (isLandscape()) {
+            width = windowHeightPx()
+            height = pillLengthPx()
+        } else {
+            width = pillLengthPx()
+            height = windowHeightPx()
+        }
+    }
+
+    /** Spans the strip end to end — the clock and icons are off, so it can. */
+    private fun chargeParams() = baseParams().apply {
+        width = resources.displayMetrics.widthPixels
         height = windowHeightPx()
     }
 
     private fun expandedParams() = baseParams().apply {
-        width = resources.displayMetrics.widthPixels - dp(16)
+        // Portrait: nearly the full short edge. Landscape: the same span would
+        // be the whole long edge, a letterbox across the screen — cap it so the
+        // card stays a card, anchored to the camera side.
+        width = if (isLandscape()) {
+            minOf(resources.displayMetrics.widthPixels - dp(16), dp(420))
+        } else {
+            resources.displayMetrics.widthPixels - dp(16)
+        }
         height = WindowManager.LayoutParams.WRAP_CONTENT
         // Only grab focus when there is a reply field to type into. A focusable
         // window stops getting ACTION_OUTSIDE, which is what made the expanded

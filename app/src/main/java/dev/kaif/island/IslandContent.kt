@@ -4,6 +4,7 @@ import android.app.RemoteInput
 import android.content.Intent
 import android.graphics.Rect
 import android.os.Bundle
+import android.view.Surface
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Spring
@@ -21,6 +22,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -35,19 +38,26 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlin.math.roundToInt
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
@@ -55,12 +65,23 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.core.graphics.drawable.toBitmap
 
+/**
+ * Quarter turns to apply to a pill's own glyphs. The lozenge is laid out
+ * natively along the camera edge, so only its contents rotate — this is how
+ * they reach the leaves without threading a parameter through every pill.
+ */
+internal val LocalPillTurns = compositionLocalOf { 0 }
+
 private val PillShape = RoundedCornerShape(percent = 50)
 private val CardShape = RoundedCornerShape(28.dp)
 private val IslandBlack = Color(0xFF0A0A0A)
+private val ChargeGreen = Color(0xFF30D158)
 
 /** Must match IslandService.TAP_LIP_DP so window and content are the same size. */
 private val TapLipDp = 34.dp
+
+/** Must match IslandService.pillLengthPx(): the lozenge's span along the camera edge. */
+private val PillLengthDp = 190.dp
 
 @Composable
 fun IslandContent(
@@ -75,6 +96,11 @@ fun IslandContent(
     cutout: State<Rect?>,
     statusBarPx: State<Int>,
     media: State<MediaInfo?>,
+    torch: State<TorchInfo?>,
+    charge: State<ChargeInfo?>,
+    rotation: State<Int>,
+    onTorchLevel: (Int) -> Unit,
+    onTorchOff: () -> Unit,
     onTapPill: () -> Unit,
     onCollapse: () -> Unit,
     onDismiss: () -> Unit,
@@ -82,19 +108,33 @@ fun IslandContent(
 ) {
     if (mode.value == IslandMode.HIDDEN) return
 
+    // Which way to turn the pill so it lies along the camera's edge and its
+    // contents still read upright for how the phone is being held.
+    val quarterTurns = when (rotation.value) {
+        Surface.ROTATION_90 -> 1
+        Surface.ROTATION_270 -> -1
+        else -> 0
+    }
+
     Box(
         modifier = Modifier.fillMaxWidth().wrapContentSize(Alignment.TopCenter),
     ) {
         if (mode.value == IslandMode.COLLAPSED) {
             when (track.value) {
                 Track.NOTIF -> notif.value?.let {
-                    Pill(it, cutout.value, statusBarPx.value, onTapPill)
+                    Pill(it, cutout.value, statusBarPx.value, quarterTurns, onTapPill)
                 }
                 Track.TIMER -> timer.value?.let {
-                    TimerPill(it, tick.value, cutout.value, statusBarPx.value, onTapPill)
+                    TimerPill(it, tick.value, cutout.value, statusBarPx.value, quarterTurns, onTapPill)
                 }
                 Track.MEDIA -> media.value?.let {
-                    MediaPill(it, cutout.value, statusBarPx.value, onTapPill)
+                    MediaPill(it, cutout.value, statusBarPx.value, quarterTurns, onTapPill)
+                }
+                Track.TORCH -> torch.value?.let {
+                    TorchPill(cutout.value, statusBarPx.value, quarterTurns, onTapPill)
+                }
+                Track.CHARGE -> charge.value?.let {
+                    ChargePill(it, cutout.value, statusBarPx.value, quarterTurns, onTapPill)
                 }
             }
         } else {
@@ -104,6 +144,9 @@ fun IslandContent(
                 initialPage = initialPage,
                 timer = timer.value,
                 media = media.value,
+                torch = torch.value,
+                onTorchLevel = onTorchLevel,
+                onTorchOff = onTorchOff,
                 tick = tick.value,
                 tracks = tracks,
                 onTimerAction = onTimerAction,
@@ -121,11 +164,11 @@ private fun TimerPill(
     tick: Long,
     cutout: Rect?,
     statusBarPx: Int,
+    quarterTurns: Int,
     onTap: () -> Unit,
 ) {
-    PillFrame(cutout, statusBarPx, onTap) {
+    PillFrame(cutout, statusBarPx, quarterTurns, onTap) {
         AppIcon(t.pkg, size = 20.dp)
-        Spacer(Modifier.width(10.dp))
         Text(
             text = if (t.expired) "0:00" else formatRemaining(t.remainingMs(nowOf(tick))),
             color = if (t.expired) Color(0xFFFF6B6B) else Color.White,
@@ -156,6 +199,9 @@ private fun ExpandedPager(
     initialPage: Int,
     timer: TimerInfo?,
     media: MediaInfo?,
+    torch: TorchInfo?,
+    onTorchLevel: (Int) -> Unit,
+    onTorchOff: () -> Unit,
     tick: Long,
     tracks: List<Track>,
     onTimerAction: (android.app.Notification.Action) -> Unit,
@@ -178,6 +224,9 @@ private fun ExpandedPager(
             when (tracks[page]) {
                 Track.TIMER -> timer?.let { TimerCard(it, tick, onTimerAction, onCollapse) }
                 Track.MEDIA -> media?.let { MediaCard(it, onCollapse) }
+                Track.TORCH -> torch?.let { TorchCard(it, onTorchLevel, onTorchOff) }
+                // Transient: never a page of the pager
+                Track.CHARGE -> Unit
                 Track.NOTIF -> Unit
             }
         }
@@ -238,8 +287,8 @@ private fun TimerCard(
 }
 
 @Composable
-private fun Pill(n: IslandNotif, cutout: Rect?, statusBarPx: Int, onTap: () -> Unit) {
-    PillFrame(cutout, statusBarPx, onTap) {
+private fun Pill(n: IslandNotif, cutout: Rect?, statusBarPx: Int, quarterTurns: Int, onTap: () -> Unit) {
+    PillFrame(cutout, statusBarPx, quarterTurns, onTap) {
         AppIcon(n.pkg, n.smallIcon, 20.dp)
     }
 }
@@ -249,36 +298,176 @@ private fun Pill(n: IslandNotif, cutout: Rect?, statusBarPx: Int, onTap: () -> U
  * bar height, so it hugs the camera — while the outer Box fills the taller
  * window and carries the click, giving a real tap target below the status bar
  * without a fat blob onscreen.
+ *
+ * Horizontally the content is pushed to the two ends, never centred: the cutout
+ * is centred too, so centred content sits directly under the camera lens. The
+ * middle of the pill belongs to the camera; the ends belong to the content.
  */
 @Composable
 private fun PillFrame(
     cutout: Rect?,
     statusBarPx: Int,
+    quarterTurns: Int,
     onTap: () -> Unit,
-    content: @Composable RowScope.() -> Unit,
+    /**
+     * Ends by default: narrow pills sit either side of the cutout. The charging
+     * pill centres instead, because it spans the whole strip and the ends are
+     * where the system clock and battery draw — content there would collide.
+     */
+    centred: Boolean = false,
+    content: @Composable () -> Unit,
 ) {
     val density = LocalDensity.current
     val statusBarH = with(density) { statusBarPx.toDp() }
     val cutoutH = cutout?.let { with(density) { it.height().toDp() } } ?: 0.dp
-    val visibleHeight = maxOf(statusBarH, cutoutH + 8.dp, 36.dp)
+    val thickness = maxOf(statusBarH, cutoutH + 8.dp, 36.dp)
+    val rotated = quarterTurns != 0
 
     Box(
+        modifier = Modifier.fillMaxSize().clickable(onClick = onTap),
+        // Portrait hangs off the top edge. Landscape hugs the camera's side
+        // edge, so the lozenge is pinned to that side instead.
+        contentAlignment = when (quarterTurns) {
+            1 -> Alignment.CenterStart
+            -1 -> Alignment.CenterEnd
+            else -> Alignment.TopCenter
+        },
+    ) {
+        if (rotated) {
+            // Lay the lozenge out natively along the edge rather than rotating
+            // an oversized horizontal one: a rotated box keeps its original
+            // layout bounds, so the long axis overflowed the window and was
+            // clipped to a stub. Only the CONTENTS turn, which is what makes
+            // the icons read upright for how the phone is held.
+            Column(
+                modifier = Modifier
+                    .height(PillLengthDp)
+                    .width(thickness)
+                    .background(IslandBlack, PillShape)
+                    .padding(vertical = 16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement =
+                    if (centred) Arrangement.Center else Arrangement.SpaceBetween,
+                // content() emits siblings. Wrapping them in a single Box made
+                // them overlap instead of spacing out down the edge — the
+                // children have to be the Column's own, not one Box's.
+            ) {
+                CompositionLocalProvider(LocalPillTurns provides quarterTurns) { content() }
+            }
+        } else {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(thickness)
+                    .background(IslandBlack, PillShape)
+                    .padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement =
+                    if (centred) Arrangement.Center else Arrangement.SpaceBetween,
+            ) { content() }
+        }
+    }
+}
+
+/**
+ * The cable just went in. Spans the whole strip, but keeps its own content in
+ * the middle: the status bar draws above overlays, so the real clock and battery
+ * land on the empty ends and appear to sit INSIDE the lozenge.
+ */
+@Composable
+private fun ChargePill(
+    c: ChargeInfo,
+    cutout: Rect?,
+    statusBarPx: Int,
+    quarterTurns: Int,
+    onTap: () -> Unit,
+) {
+    PillFrame(cutout, statusBarPx, quarterTurns, onTap, centred = true) {
+        Text(
+            "Charging",
+            color = Color.White,
+            style = MaterialTheme.typography.titleMedium,
+        )
+        Spacer(Modifier.width(10.dp))
+        Text(
+            "${c.percent}%",
+            color = ChargeGreen,
+            style = MaterialTheme.typography.titleMedium,
+        )
+        Spacer(Modifier.width(8.dp))
+        BatteryBar(c.percent)
+    }
+}
+
+@Composable
+private fun BatteryBar(percent: Int) {
+    Box(
         modifier = Modifier
+            .size(width = 34.dp, height = 16.dp)
+            .background(Color(0x33FFFFFF), RoundedCornerShape(5.dp))
+            .padding(2.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxHeight()
+                .fillMaxWidth(percent.coerceIn(0, 100) / 100f)
+                .background(ChargeGreen, RoundedCornerShape(3.dp)),
+        )
+    }
+}
+
+/** Torch is on. There is no app behind it, so the glyph carries both ends. */
+@Composable
+private fun TorchPill(cutout: Rect?, statusBarPx: Int, quarterTurns: Int, onTap: () -> Unit) {
+    PillFrame(cutout, statusBarPx, quarterTurns, onTap) {
+        Text("🔦", style = MaterialTheme.typography.titleMedium)
+        Text(
+            text = "ON",
+            color = Color(0xFFFFD54F),
+            style = MaterialTheme.typography.labelLarge,
+        )
+    }
+}
+
+/**
+ * Brightness for the torch. The slider only appears on a lamp that reports more
+ * than one strength level — on an on/off lamp it would be a lie.
+ */
+@Composable
+private fun TorchCard(t: TorchInfo, onLevel: (Int) -> Unit, onOff: () -> Unit) {
+    Column(
+        modifier = Modifier
+            .padding(top = 6.dp)
             .fillMaxWidth()
-            .height(visibleHeight + TapLipDp)
-            .clickable(onClick = onTap),
-        contentAlignment = Alignment.TopCenter,
+            .background(IslandBlack, CardShape)
+            .padding(20.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(visibleHeight)
-                .background(IslandBlack, PillShape)
-                .padding(horizontal = 16.dp),
+            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center,
-            content = content,
-        )
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text("Flashlight", color = Color.White,
+                style = MaterialTheme.typography.titleMedium)
+            TextButton(onClick = onOff) {
+                Text("Turn off", color = Color(0xFFFFD54F))
+            }
+        }
+        if (t.maxLevel > 1) {
+            // Track the drag locally: the camera callback is the source of truth
+            // but it lags the finger, and a slider that snaps back is unusable.
+            var level by remember(t.level) { mutableFloatStateOf(t.level.toFloat()) }
+            Slider(
+                value = level,
+                onValueChange = { level = it; onLevel(it.roundToInt()) },
+                valueRange = 1f..t.maxLevel.toFloat(),
+                colors = SliderDefaults.colors(
+                    thumbColor = Color(0xFFFFD54F),
+                    activeTrackColor = Color(0xFFFFD54F),
+                ),
+            )
+        }
     }
 }
 
@@ -344,10 +533,9 @@ private fun ExpandedCard(n: IslandNotif, onDismiss: () -> Unit, onOpen: () -> Un
 }
 
 @Composable
-private fun MediaPill(m: MediaInfo, cutout: Rect?, statusBarPx: Int, onTap: () -> Unit) {
-    PillFrame(cutout, statusBarPx, onTap) {
+private fun MediaPill(m: MediaInfo, cutout: Rect?, statusBarPx: Int, quarterTurns: Int, onTap: () -> Unit) {
+    PillFrame(cutout, statusBarPx, quarterTurns, onTap) {
         AppIcon(m.packageName, size = 20.dp)
-        Spacer(Modifier.width(10.dp))
         Text(
             text = if (m.playing) "\u25B6" else "\u23F8",
             color = Color(0xFF4CD964),
@@ -365,6 +553,8 @@ private fun AppIcon(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    // Read outside graphicsLayer: that lambda is not a composable scope
+    val turns = LocalPillTurns.current
     val bitmap = remember(pkg, fallback) {
         runCatching {
             context.packageManager.getApplicationIcon(pkg).toBitmap(96, 96).asImageBitmap()
@@ -376,7 +566,10 @@ private fun AppIcon(
         Image(
             bitmap = bitmap,
             contentDescription = null,
-            modifier = modifier.size(size).clip(CircleShape),
+            modifier = modifier
+                .size(size)
+                .clip(CircleShape)
+                .graphicsLayer { rotationZ = turns * 90f },
         )
     }
 }

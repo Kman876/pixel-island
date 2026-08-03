@@ -27,6 +27,24 @@
             </intent-filter>
         </activity>
 
+        <!--
+          Home screen. A launcher gets no privilege over the status bar; it can
+          only hide it on its own window, which is exactly what this is for.
+          showWallpaper so it sits on the user's wallpaper, not a blank sheet.
+        -->
+        <activity
+            android:name=".LauncherActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:stateNotNeeded="true"
+            android:theme="@style/LauncherTheme">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.HOME" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
         <service
             android:name=".IslandService"
             android:exported="false"

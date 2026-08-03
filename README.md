@@ -31,6 +31,7 @@ the expanded view returns to the countdown.
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 qa/grant.sh                 # overlay + notification-listener grants over adb
 qa/make-permanent.sh        # island replaces system heads-up banners
+qa/declutter.sh             # hide status-bar notification icons (see below)
 ```
 Or launch the app and grant the two permissions by hand.
 
@@ -74,6 +75,15 @@ and the touch whenever an app was foreground.
   aren't installed yet. It is Play-restricted; this app is sideloaded.
 - **`heads_up_notifications_enabled 0` is global**, affecting every app.
   Revert with `adb shell settings put global heads_up_notifications_enabled 1`.
+- **`qa/declutter.sh` is global and can be lost at any time.** Status bar disable
+  flags are held against a binder token, not persisted. Observed on device: the
+  `notification-icons` flag vanished with no reboot at all — `mDisabled1` simply
+  dropped `0x20000` and the icons came back. Re-run the script whenever they
+  reappear. Revert deliberately with
+  `adb shell cmd statusbar send-disable-flag none`.
+- With notification icons hidden, a **missed island peek leaves no at-a-glance
+  cue** — nothing in the strip hints something is waiting until you pull the
+  shade. Nothing is lost; only the persistent hint is.
 - Sensitive Settings screens suppress all app overlays (tapjacking
   protection), so the island won't appear there. That is the OS working.
 
@@ -102,6 +112,15 @@ and the touch whenever an app was foreground.
   play"**. Track the sessions seen playing; keep the newest one while it is
   merely `PAUSED`; drop it on `STOPPED`/`NONE` or when the session dies, which
   is what swiping the app away actually produces.
+- Status-bar **notification icons are not `icon_blacklist` slots**.
+  `Settings.Secure.icon_blacklist` only covers the slots `cmd statusbar
+  get-status-icons` prints (`wifi`, `bluetooth`, `alarm_clock`, `volume`…); the
+  notification icon area is a separate view. The only reach into it is
+  `DISABLE_NOTIFICATION_ICONS`, and `android.permission.STATUS_BAR` is
+  signature-level — `pm grant` handles runtime permissions only, so a sideloaded
+  app can never call `StatusBarManager.disable()` itself. Hence an adb script,
+  not app code. A launcher is no substitute: the status bar belongs to SystemUI,
+  so a launcher can only hide it on its own window, never system-wide.
 - A `NotificationListenerService` only sees notifications posted **after** it
   connects, and it binds before the service that consumes them. Replay
   `activeNotifications` on connect *and* replay the last value when a sink
