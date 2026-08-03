@@ -32,7 +32,51 @@ data class TimerInfo(
         private val REMAINING = Regex("""⏳(\d+):(\d{2}):(\d{2})""")
 
         fun from(sbn: StatusBarNotification, context: Context): TimerInfo? =
-            fromSortKey(sbn) ?: fromChronometer(sbn, context)
+            fromMetrics(sbn) ?: fromSortKey(sbn) ?: fromChronometer(sbn, context)
+
+        /**
+         * Clock 9.0 ("Timers v2") moved to Android 16's promoted-ongoing
+         * MetricStyle and stopped posting BOTH of the things we used to read:
+         * sortKey is gone entirely and contentView is null, so the sortKey path
+         * and the Chronometer fallback both returned null and the timer simply
+         * never reached the island.
+         *
+         * The replacement is better than what it broke. Each entry in
+         * android.metrics carries a value bundle with `zeroElapsedRealtime` —
+         * the elapsedRealtime at which the countdown reaches zero — so there is
+         * no string to parse and no anchoring against notification.when.
+         *
+         * Tried first: a phone with Clock 9 has no sortKey to fall back to, and
+         * a phone with older Clock has no metrics, so the two never collide.
+         */
+        private fun fromMetrics(sbn: StatusBarNotification): TimerInfo? {
+            val list = runCatching {
+                @Suppress("DEPRECATION")
+                sbn.notification.extras.getParcelableArrayList<android.os.Bundle>("android.metrics")
+            }.getOrNull() ?: return null
+
+            val now = android.os.SystemClock.elapsedRealtime()
+            // Clock posts one entry per running timer. The island shows one
+            // countdown, and the one about to fire is the one that matters.
+            val soonest = list
+                .mapNotNull { @Suppress("DEPRECATION") it.get("value") as? android.os.Bundle }
+                .filter { it.getBoolean("countDown", false) }
+                .mapNotNull { it.getLong("zeroElapsedRealtime", -1L).takeIf { z -> z > 0 } }
+                .minOrNull() ?: return null
+
+            val remaining = soonest - now
+            return TimerInfo(
+                pkg = sbn.packageName,
+                key = sbn.key,
+                endAt = System.currentTimeMillis() + remaining,
+                pausedRemaining = remaining.coerceAtLeast(0L),
+                // A paused timer stops advertising a zero point to count to;
+                // there is no separate paused flag in this format.
+                paused = false,
+                expired = remaining <= 0,
+                actions = sbn.notification.actions?.toList() ?: emptyList(),
+            )
+        }
 
         private fun fromSortKey(sbn: StatusBarNotification): TimerInfo? {
             val sortKey = sbn.notification.sortKey ?: return null

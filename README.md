@@ -40,6 +40,25 @@ Mirrors the Clock app rather than owning a timer, so "Hey Google, set a timer
 for 10 minutes" works and the island can never disagree with the real one.
 Pause / Add 1 min / Stop fire Clock's own notification actions.
 
+**Clock 9.0 changed the format entirely.** The "Timers v2" channel posts an
+Android 16 promoted-ongoing `Notification$MetricStyle`: no `sortKey` at all,
+`contentView=null`, `title`/`text` null. Both older paths below read exactly
+those fields, so on an updated phone the timer silently stopped reaching the
+island — no error, no log, just nothing. The countdown now lives in the
+`android.metrics` extra, a list of bundles each carrying:
+
+```
+metrics[0].label                     = Timer
+metrics[0].value.zeroElapsedRealtime = 15434384   # elapsedRealtime at zero
+metrics[0].value.countDown           = true
+```
+
+That is strictly better than what it replaced — an absolute zero point needing
+no parsing and no anchoring against `notification.when`. Clock posts one entry
+per running timer; the island shows the one firing soonest. The two older paths
+remain as fallbacks, and cannot collide: a phone with Clock 9 has no `sortKey`,
+and a phone with older Clock has no `metrics`.
+
 Google Clock makes this harder than it looks: its timer notification has
 `title=null`, `text=null`, no chronometer extras, and a custom RemoteViews
 layout. The countdown is only readable from an undocumented debug string it
@@ -130,6 +149,7 @@ and the touch whenever an app was foreground.
 
 ## QA
 ```bash
+qa/regress.sh               # ALL tracks, on a real device — run before committing
 qa/qa-up.sh                 # headless AVD (--gui for a window)
 qa/notif-uat.sh             # notification matrix across 7 foreground apps
 qa/notif-matrix.sh          # shell-postable notification shapes
@@ -139,6 +159,14 @@ qa/qa-down.sh
 `adb shell settings put global island_peek_ms 20000` slows the peek for
 scripted taps (`settings delete` restores the 4s default).
 
+**Run `qa/regress.sh` on the phone, not the emulator, and run it for every
+change rather than only the track being worked on.** Both halves of that were
+learned the hard way: a release added torch, charging, landscape and a launcher
+on top of a working timer and verified only that it compiled — and the emulator
+would not have caught the break anyway, because its Clock is old enough to still
+post `sortKey`. Compiling is not passing, and passing on an emulator is not
+passing.
+
 Emulator QA covers correctness; feel — springs, shaders, timing — only means
 anything on real hardware. The bundled `qa/docker-compose.yml` is kept for
 reference but its emulator wedges on Linux 6.18; the host SDK emulator
@@ -146,5 +174,5 @@ replaces it.
 
 ## Not done yet
 AGSL metaball morph, album art, call Answer/Decline buttons, multiple
-simultaneous timers, `FLAG_PROMOTED_ONGOING` (API 36) filtering.
+simultaneous timers (Clock 9 exposes them all; the island shows the soonest).
 Timer-expiry "Stop" is implemented but not yet verified live.

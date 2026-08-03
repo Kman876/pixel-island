@@ -213,6 +213,9 @@ class IslandService : Service() {
     private fun showNext() {
         if (gated() || queue.isEmpty()) return
         current.value = queue.removeFirst()
+        // The one transition that used to log nothing, which made the whole
+        // notification track look dead to qa/regress.sh when it was working.
+        Log.i(TAG, "showNext(NOTIF) from mode=$mode, ${queue.size} queued")
         // Auto-expand: a 4s pill was unreadable and required winning a race to
         // tap it. Show the message outright, then hand back to the timer.
         mode = IslandMode.EXPANDED
