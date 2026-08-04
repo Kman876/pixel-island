@@ -37,6 +37,9 @@ class CannonActivity : ComponentActivity() {
         nm.createNotificationChannel(
             NotificationChannel(CHANNEL, "Cannon", NotificationManager.IMPORTANCE_HIGH)
         )
+
+        // Scripted shots live in ShotReceiver, not here: they must not bring the
+        // cannon to the foreground, and an activity always does.
         setContent {
             Column(
                 modifier = Modifier.fillMaxSize().padding(24.dp).verticalScroll(rememberScrollState()),

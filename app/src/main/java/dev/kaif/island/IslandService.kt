@@ -4,6 +4,7 @@ import android.app.ActivityOptions
 import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
+import android.app.PendingIntent
 import android.app.NotificationManager
 import android.app.Service
 import android.content.BroadcastReceiver
@@ -21,7 +22,6 @@ import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
 import android.view.Gravity
-import android.view.MotionEvent
 import android.view.WindowManager
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.platform.ComposeView
@@ -32,8 +32,8 @@ import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 /** How the island is shown. WHAT it shows is decided by track priority. */
 enum class IslandMode { HIDDEN, COLLAPSED, EXPANDED }
 
-/** Which track owns the collapsed pill. Timer outranks torch outranks media. */
-enum class Track { CHARGE, NOTIF, TIMER, TORCH, MEDIA }
+/** Which track owns the collapsed pill. Call outranks all; timer outranks torch outranks media. */
+enum class Track { CALL, CHARGE, NOTIF, TIMER, TORCH, MEDIA }
 
 /**
  * Owns the overlay window. Invisible-when-idle is literal: in HIDDEN there is
@@ -53,6 +53,7 @@ class IslandService : Service() {
     private val uiMode = mutableStateOf(IslandMode.HIDDEN)
     private val uiTrack = mutableStateOf(Track.NOTIF)
     private val timer = mutableStateOf<TimerInfo?>(null)
+    private val call = mutableStateOf<CallInfo?>(null)
     private val tick = mutableStateOf(0L)
     private val initialPage = mutableStateOf(0)
     private val cutout = mutableStateOf<Rect?>(null)
@@ -109,7 +110,14 @@ class IslandService : Service() {
         IslandBus.timerSink = { t ->
             handler.post {
                 timer.value = t
-                if (timer.value == null) stopTicking()
+                if (!needsTicking()) stopTicking()
+                reconcile()
+            }
+        }
+        IslandBus.callSink = { c ->
+            handler.post {
+                call.value = c
+                if (!needsTicking()) stopTicking()
                 reconcile()
             }
         }
@@ -169,6 +177,7 @@ class IslandService : Service() {
             ?.unregisterDisplayListener(displayListener)
         IslandBus.sink = null
         IslandBus.timerSink = null
+        IslandBus.callSink = null
         stopTicking()
         unregisterReceiver(unlockReceiver)
         removeWindow()
@@ -185,6 +194,9 @@ class IslandService : Service() {
      * is easy to forget, while a music glyph you can't see changes nothing.
      */
     private fun collapsedTrack(): Track? = when {
+        // A live call beats everything. Nothing on the phone matters more than
+        // the conversation you are currently in.
+        call.value != null -> Track.CALL
         charge.value != null -> Track.CHARGE
         current.value != null -> Track.NOTIF
         timer.value != null -> Track.TIMER
@@ -253,7 +265,14 @@ class IslandService : Service() {
         uiMode.value = mode
         uiTrack.value = track
         // reconcile() can route here too, so the wide geometry lives with the
-        // track rather than only on the showCharging() path
+        // track rather than only on the showCharging() path.
+        //
+        // CALL deliberately does NOT share it. A wide pill has to centre its
+        // content to keep the ends free for the system clock and battery, and
+        // centred content sits directly under the camera lens. The charge pill
+        // survives that because it is a two-second transient; a call pill is on
+        // screen for the whole call, so it takes the narrow geometry and lets its
+        // content straddle the cutout instead.
         addWindow(if (track == Track.CHARGE) chargeParams() else collapsedParams())
         startTickingIfNeeded()
     }
@@ -320,8 +339,11 @@ class IslandService : Service() {
     }
     private var ticking = false
 
+    /** A countdown or a call duration — either needs a 1s repaint to stay honest. */
+    private fun needsTicking() = timer.value != null || call.value != null
+
     private fun startTickingIfNeeded() {
-        if (ticking || timer.value == null || mode == IslandMode.HIDDEN) return
+        if (ticking || !needsTicking() || mode == IslandMode.HIDDEN) return
         ticking = true
         handler.post(ticker)
     }
@@ -348,9 +370,32 @@ class IslandService : Service() {
     private fun addWindow(params: WindowManager.LayoutParams) {
         removeWindow()
         val o = OverlayOwner()
-        val root = TapCatcher(this) {
-            if (mode == IslandMode.COLLAPSED) expand()
-        }
+        val root = TapCatcher(
+            context = this,
+            onTap = {
+                when {
+                    // The call track has no expanded form — there is nothing the
+                    // island should offer that the real call screen doesn't do
+                    // better. Tapping goes there instead.
+                    call.value != null -> launch(call.value?.contentIntent)
+                    mode == IslandMode.COLLAPSED -> expand()
+                }
+            },
+            // Swipe up on the collapsed pill means the same as swipe up on the
+            // card: send it away. A transient peek goes entirely; an ongoing
+            // track only steps back to the pill it came from.
+            //
+            // A live call is exempt: it is still happening, and reconcile() would
+            // only put it straight back — a gesture that visibly does nothing is
+            // worse than one that is ignored.
+            onSwipeUp = {
+                when {
+                    call.value != null -> Unit
+                    current.value != null -> hide()
+                    else -> collapse()
+                }
+            },
+        )
         // Owners must live on the ROOT view: Compose walks up the tree to find
         // them, so setting them on the inner ComposeView alone crashes.
         root.setViewTreeLifecycleOwner(o)
@@ -384,13 +429,17 @@ class IslandService : Service() {
                     media = media,
                     torch = torch,
                     charge = charge,
+                    call = call,
                     rotation = displayRotation,
                     onTorchLevel = { lvl -> torchWatcher?.setLevel(lvl) },
                     onTorchOff = { torchWatcher?.turnOff() },
-                    onTapPill = { expand() },
+                    onTapPill = {
+                        if (call.value != null) launch(call.value?.contentIntent) else expand()
+                    },
                     onCollapse = { collapse() },
                     onDismiss = { hide() },
                     onOpen = { openNotification() },
+                    onReplyFocus = { onReplyFocus() },
                 )
             }
         }
@@ -398,20 +447,6 @@ class IslandService : Service() {
         root.addView(v)
         root.interceptTaps =
             mode == IslandMode.COLLAPSED
-        root.setOnTouchListener { _, ev ->
-            when (ev.action) {
-                MotionEvent.ACTION_OUTSIDE -> {
-                    when {
-                        mode == IslandMode.EXPANDED -> collapse()
-                        // Ongoing tracks rest here; only a transient peek dismisses
-                        current.value != null -> hide()
-                        else -> Unit
-                    }
-                    true
-                }
-                else -> false
-            }
-        }
         wm.addView(root, params)
         view = root
         owner = o
@@ -435,8 +470,15 @@ class IslandService : Service() {
             else -> Gravity.TOP or Gravity.CENTER_HORIZONTAL
         }
         y = 0
+        // No FLAG_WATCH_OUTSIDE_TOUCH: it turned every stray tap anywhere on the
+        // screen into a dismiss, so a peek was usually gone before it could be
+        // read. Leaving is now an explicit act — swipe up, Back, or the timeout.
+        //
+        // ALT_FOCUSABLE_IM on top of NOT_FOCUSABLE so the IME never treats this
+        // window as a target. Losing the keyboard in the app underneath was the
+        // single most disruptive thing the island did.
         flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-            WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH or
+            WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM or
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
             WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
         layoutInDisplayCutoutMode =
@@ -467,8 +509,16 @@ class IslandService : Service() {
      * this failed before: no app, no island, no error.
      */
     private fun openNotification() {
-        val pi = current.value?.contentIntent
-        if (pi == null) { Log.w(TAG, "open: no contentIntent"); return }
+        if (launch(current.value?.contentIntent, current.value?.pkg)) hide()
+    }
+
+    /**
+     * Fire a notification's PendingIntent, returning whether it actually went.
+     * Shared by the notification card and the call pill so the awkward part —
+     * the background-activity-launch opt-in described above — exists once.
+     */
+    private fun launch(pi: PendingIntent?, pkg: String? = null): Boolean {
+        if (pi == null) { Log.w(TAG, "open: no contentIntent"); return false }
         val opts = ActivityOptions.makeBasic()
             .setPendingIntentBackgroundActivityStartMode(
                 ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
@@ -480,10 +530,8 @@ class IslandService : Service() {
             // Cancelled between render and tap: the notification is already gone
             Log.w(TAG, "open: send failed (${e.javaClass.simpleName})")
         }
-        if (sent.isSuccess) {
-            Log.i(TAG, "open: launched ${current.value?.pkg}")
-            hide()
-        }
+        if (sent.isSuccess) Log.i(TAG, "open: launched ${pkg ?: pi.creatorPackage}")
+        return sent.isSuccess
     }
 
     /**
@@ -525,12 +573,46 @@ class IslandService : Service() {
             resources.displayMetrics.widthPixels - dp(16)
         }
         height = WindowManager.LayoutParams.WRAP_CONTENT
-        // Only grab focus when there is a reply field to type into. A focusable
-        // window stops getting ACTION_OUTSIDE, which is what made the expanded
-        // timer impossible to minimise.
-        if (current.value?.replyAction != null) {
-            flags = flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
+        // Deliberately NOT focusable, even when the notification carries a reply
+        // action. WhatsApp and Telegram always attach a RemoteInput, so keying
+        // focus off replyAction meant the overlay stole focus the instant it
+        // appeared and killed the keyboard in the app being typed in. Focus is
+        // taken later, by setFocusable(true), and only once the reply field is
+        // actually tapped.
+    }
+
+    /**
+     * Hand focus to the island, or give it back.
+     *
+     * A window cannot receive text input without focus, but a focused overlay
+     * tears down the IME of whatever is underneath — so focus is a thing to
+     * borrow for the duration of a reply, not a property of the window.
+     *
+     * Rebuilt from [expandedParams] rather than mutating the live params, so the
+     * geometry stays in one place.
+     */
+    private fun setFocusable(on: Boolean) {
+        val v = view ?: return
+        val p = expandedParams()
+        if (on) {
+            p.flags = p.flags and
+                (WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM).inv()
         }
+        Log.i(TAG, "setFocusable($on)")
+        runCatching { wm.updateViewLayout(v, p) }
+    }
+
+    /**
+     * The reply field was tapped. Take focus so the keyboard can open, and stop
+     * the peek timing out from under someone mid-sentence — but re-arm a longer
+     * one, because a focusable overlay left open swallows every keystroke on the
+     * device and there has to be a way out that isn't a reboot.
+     */
+    private fun onReplyFocus() {
+        setFocusable(true)
+        handler.removeCallbacks(retract)
+        handler.postDelayed(retract, REPLY_MS)
     }
 
     // ---- foreground plumbing -------------------------------------------
@@ -553,5 +635,7 @@ class IslandService : Service() {
         private const val TAP_LIP_DP = 34
         private const val PEEK_MS = 4_000L
         private const val EXPAND_MS = 15_000L
+        /** Long, but not infinite: a focused overlay eats every keystroke. */
+        private const val REPLY_MS = 30_000L
     }
 }

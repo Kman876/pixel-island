@@ -3,6 +3,7 @@ package dev.kaif.island
 import android.content.Context
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.ViewConfiguration
 import android.widget.FrameLayout
 
 /**
@@ -15,11 +16,22 @@ import android.widget.FrameLayout
  *
  * In collapsed states we intercept DOWN here, before any child sees it. In
  * expanded states we intercept nothing, so buttons and the reply field work.
+ *
+ * Because it intercepts, it also has to be the one to tell a tap from a swipe:
+ * it used to fire [onTap] on any ACTION_UP, so dragging the pill upward read as
+ * a tap and expanded the very thing you were trying to push away.
  */
-class TapCatcher(context: Context, private val onTap: () -> Unit) : FrameLayout(context) {
+class TapCatcher(
+    context: Context,
+    private val onTap: () -> Unit,
+    private val onSwipeUp: () -> Unit = {},
+) : FrameLayout(context) {
 
     var interceptTaps: Boolean = true
     var onBack: (() -> Unit)? = null
+
+    private val slop = ViewConfiguration.get(context).scaledTouchSlop
+    private var downY = 0f
 
     init { isFocusableInTouchMode = true }
 
@@ -36,7 +48,15 @@ class TapCatcher(context: Context, private val onTap: () -> Unit) : FrameLayout(
 
     override fun onTouchEvent(ev: MotionEvent): Boolean {
         if (!interceptTaps) return super.onTouchEvent(ev)
-        if (ev.actionMasked == MotionEvent.ACTION_UP) onTap()
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> downY = ev.rawY
+            MotionEvent.ACTION_UP -> {
+                // Only upward travel counts. Downward is left as a tap: the pill
+                // hangs off the top edge, so a finger sliding down off it is
+                // someone reaching for it, not dismissing it.
+                if (ev.rawY - downY < -slop) onSwipeUp() else onTap()
+            }
+        }
         return true
     }
 }

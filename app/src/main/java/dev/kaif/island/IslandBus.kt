@@ -34,6 +34,22 @@ object IslandBus {
     @Volatile
     private var lastTimer: TimerInfo? = null
 
+    /**
+     * Live call, or null when it ends. Replays on attach for the same reason the
+     * timer does: the listener binds before IslandService is up, so a call
+     * already in progress through a restart would otherwise be posted into a
+     * null sink and lost.
+     */
+    @Volatile
+    var callSink: ((CallInfo?) -> Unit)? = null
+        set(value) {
+            field = value
+            lastCall?.let { value?.invoke(it) }
+        }
+
+    @Volatile
+    private var lastCall: CallInfo? = null
+
     fun post(n: IslandNotif) {
         val s = sink
         if (s != null) s(n) else synchronized(pending) { pending.addLast(n) }
@@ -42,6 +58,17 @@ object IslandBus {
     fun postTimer(t: TimerInfo) {
         lastTimer = t
         timerSink?.invoke(t)
+    }
+
+    fun postCall(c: CallInfo) {
+        lastCall = c
+        callSink?.invoke(c)
+    }
+
+    fun callRemoved(key: String) {
+        if (lastCall?.key != key) return
+        lastCall = null
+        callSink?.invoke(null)
     }
 
     fun timerRemoved(key: String) {

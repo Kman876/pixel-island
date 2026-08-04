@@ -62,6 +62,31 @@ echo "== notification =="
 sh cmd notification post -S bigtext -t 'Regression' regress 'body' >/dev/null 2>&1
 check "notification outranks the timer" 'showNext\(NOTIF\)'
 
+echo "== call =="
+"$ADB" -s "$DEV" logcat -c
+# Started from the shell, not via ShotReceiver: a CallStyle notification is only
+# postable from a foreground service, and a background receiver may not start one.
+sh am start-foreground-service -n dev.kaif.cannon/.CallService >/dev/null 2>&1
+check "connected call claims the pill" 'showCollapsed\(CALL\)'
+sh am stopservice -n dev.kaif.cannon/.CallService >/dev/null 2>&1
+sleep 2
+
+# Ringing belongs to the dialer's full-screen UI. The island must produce NOTHING
+# for it -- not a call pill, and not a notification peek either, which is exactly
+# how it leaked the first time.
+echo "== ringing call is ignored =="
+"$ADB" -s "$DEV" logcat -c
+sh am start-foreground-service -n dev.kaif.cannon/.CallService --ez incoming true >/dev/null 2>&1
+sleep 4
+if "$ADB" -s "$DEV" logcat -d | grep -qE 'showCollapsed\(CALL\)|showNext\(NOTIF\)'; then
+    echo "  FAIL  ringing call reached the island"
+    FAIL=$((FAIL+1))
+else
+    echo "  PASS  ringing call ignored"
+fi
+sh am stopservice -n dev.kaif.cannon/.CallService >/dev/null 2>&1
+sleep 2
+
 echo "== charging =="
 "$ADB" -s "$DEV" logcat -c
 sh dumpsys battery unplug >/dev/null

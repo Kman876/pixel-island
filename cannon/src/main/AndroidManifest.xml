@@ -2,6 +2,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- CallStyle notifications are only postable from a foreground service -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
 
     <application
         android:label="Notif Cannon"
@@ -13,5 +16,16 @@
             </intent-filter>
         </activity>
         <receiver android:name=".ReplyReceiver" android:exported="false" />
+        <!-- exported so `adb shell am broadcast` can fire a shot; QA stub only -->
+        <receiver android:name=".ShotReceiver" android:exported="true" />
+        <!-- exported so adb can start it; a receiver may not (QA stub only) -->
+        <service
+            android:name=".CallService"
+            android:exported="true"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="QA call notification stub" />
+        </service>
     </application>
 </manifest>

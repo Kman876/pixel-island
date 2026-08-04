@@ -7,6 +7,7 @@ import android.os.Bundle
 import android.view.Surface
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.fadeIn
@@ -26,6 +27,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -45,16 +47,24 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
@@ -76,6 +86,7 @@ private val PillShape = RoundedCornerShape(percent = 50)
 private val CardShape = RoundedCornerShape(28.dp)
 private val IslandBlack = Color(0xFF0A0A0A)
 private val ChargeGreen = Color(0xFF30D158)
+private val CallGreen = Color(0xFF4CD964)
 
 /** Must match IslandService.TAP_LIP_DP so window and content are the same size. */
 private val TapLipDp = 34.dp
@@ -98,6 +109,7 @@ fun IslandContent(
     media: State<MediaInfo?>,
     torch: State<TorchInfo?>,
     charge: State<ChargeInfo?>,
+    call: State<CallInfo?>,
     rotation: State<Int>,
     onTorchLevel: (Int) -> Unit,
     onTorchOff: () -> Unit,
@@ -105,6 +117,7 @@ fun IslandContent(
     onCollapse: () -> Unit,
     onDismiss: () -> Unit,
     onOpen: () -> Unit,
+    onReplyFocus: () -> Unit,
 ) {
     if (mode.value == IslandMode.HIDDEN) return
 
@@ -136,6 +149,9 @@ fun IslandContent(
                 Track.CHARGE -> charge.value?.let {
                     ChargePill(it, cutout.value, statusBarPx.value, quarterTurns, onTapPill)
                 }
+                Track.CALL -> call.value?.let {
+                    CallPill(it, tick.value, cutout.value, statusBarPx.value, quarterTurns, onTapPill)
+                }
             }
         } else {
             ExpandedPager(
@@ -152,6 +168,7 @@ fun IslandContent(
                 onTimerAction = onTimerAction,
                 onDismiss = onDismiss,
                 onOpen = onOpen,
+                onReplyFocus = onReplyFocus,
             )
         }
     }
@@ -207,49 +224,122 @@ private fun ExpandedPager(
     onTimerAction: (android.app.Notification.Action) -> Unit,
     onDismiss: () -> Unit,
     onOpen: () -> Unit,
+    onReplyFocus: () -> Unit,
 ) {
-    if (notif != null) { ExpandedCard(notif, onDismiss, onOpen); return }
+    if (notif != null) {
+        SwipeUpToDismiss(onDismiss) { ExpandedCard(notif, onDismiss, onOpen, onReplyFocus) }
+        return
+    }
     if (tracks.isEmpty()) return
     val pagerState = rememberPagerState(
         initialPage = initialPage.coerceIn(0, tracks.lastIndex),
         pageCount = { tracks.size },
     )
-    Column(
-        // Swipe up anywhere on the card to minimise, as well as tapping it
-        modifier = Modifier.pointerInput(Unit) {
-            detectVerticalDragGestures { _, dy -> if (dy < -12f) onCollapse() }
-        },
-    ) {
-        HorizontalPager(state = pagerState) { page ->
-            when (tracks[page]) {
-                Track.TIMER -> timer?.let { TimerCard(it, tick, onTimerAction, onCollapse) }
-                Track.MEDIA -> media?.let { MediaCard(it, onCollapse) }
-                Track.TORCH -> torch?.let { TorchCard(it, onTorchLevel, onTorchOff) }
-                // Transient: never a page of the pager
-                Track.CHARGE -> Unit
-                Track.NOTIF -> Unit
+    // Ongoing tracks step back to their pill rather than vanishing, so "dismiss"
+    // here means collapse. The gesture is identical either way, which is the
+    // point: one motion, one meaning, whatever is on screen.
+    SwipeUpToDismiss(onCollapse) {
+        Column {
+            HorizontalPager(state = pagerState) { page ->
+                when (tracks[page]) {
+                    Track.TIMER -> timer?.let { TimerCard(it, tick, onTimerAction, onCollapse) }
+                    Track.MEDIA -> media?.let { MediaCard(it, onCollapse) }
+                    Track.TORCH -> torch?.let { TorchCard(it, onTorchLevel, onTorchOff) }
+                    // Transient: never a page of the pager
+                    Track.CHARGE -> Unit
+                    Track.NOTIF -> Unit
+                    // The call track has no expanded form at all — tapping it
+                    // opens the real call screen instead.
+                    Track.CALL -> Unit
+                }
             }
-        }
-        if (tracks.size > 1) {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
-                horizontalArrangement = Arrangement.Center,
-            ) {
-                repeat(tracks.size) { i ->
-                    Box(
-                        Modifier
-                            .padding(horizontal = 3.dp)
-                            .size(6.dp)
-                            .background(
-                                if (i == pagerState.currentPage) Color.White else Color(0x55FFFFFF),
-                                CircleShape,
-                            )
-                    )
+            if (tracks.size > 1) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                    horizontalArrangement = Arrangement.Center,
+                ) {
+                    repeat(tracks.size) { i ->
+                        Box(
+                            Modifier
+                                .padding(horizontal = 3.dp)
+                                .size(6.dp)
+                                .background(
+                                    if (i == pagerState.currentPage) Color.White else Color(0x55FFFFFF),
+                                    CircleShape,
+                                )
+                        )
+                    }
                 }
             }
         }
     }
 }
+
+/**
+ * Swipe up to send the island away, the way the stock heads-up banner goes.
+ *
+ * This replaces a bare `detectVerticalDragGestures { if (dy < -12f) … }`, which
+ * fired on a twelve-pixel twitch with no animation — the card simply blinked out
+ * of existence with no sense that a gesture had happened. Worse, dismissal used
+ * to also ride on FLAG_WATCH_OUTSIDE_TOUCH, so any tap anywhere killed the peek
+ * before it could be read. Leaving is now something you do on purpose.
+ *
+ * Downward drag is rubber-banded rather than blocked outright: a hard stop feels
+ * broken, a quarter-rate give reads as "this doesn't go that way".
+ */
+@Composable
+private fun SwipeUpToDismiss(onDismiss: () -> Unit, content: @Composable () -> Unit) {
+    val offsetY = remember { Animatable(0f) }
+    val scope = rememberCoroutineScope()
+    var heightPx by remember { mutableIntStateOf(0) }
+    // Latch it: the drag continues to deliver events while the exit animation
+    // runs, and firing onDismiss twice hides an island that is already gone.
+    var dismissed by remember { mutableStateOf(false) }
+
+    Box(
+        modifier = Modifier
+            .onSizeChanged { heightPx = it.height }
+            .offset { IntOffset(0, offsetY.value.roundToInt()) }
+            .graphicsLayer {
+                val travel = if (heightPx > 0) (-offsetY.value / heightPx) else 0f
+                alpha = 1f - travel.coerceIn(0f, 1f) * 0.8f
+            }
+            .pointerInput(heightPx) {
+                detectVerticalDragGestures(
+                    onVerticalDrag = { change, dy ->
+                        if (dismissed) return@detectVerticalDragGestures
+                        change.consume()
+                        val next = offsetY.value + if (dy < 0) dy else dy * 0.25f
+                        scope.launch { offsetY.snapTo(next.coerceAtMost(RubberBandPx)) }
+                    },
+                    onDragEnd = {
+                        if (dismissed) return@detectVerticalDragGestures
+                        val threshold = heightPx * 0.25f
+                        if (heightPx > 0 && -offsetY.value > threshold) {
+                            dismissed = true
+                            scope.launch {
+                                offsetY.animateTo(
+                                    -heightPx.toFloat(),
+                                    spring(stiffness = Spring.StiffnessMedium),
+                                )
+                                onDismiss()
+                            }
+                        } else {
+                            scope.launch {
+                                offsetY.animateTo(
+                                    0f,
+                                    spring(dampingRatio = Spring.DampingRatioMediumBouncy),
+                                )
+                            }
+                        }
+                    },
+                )
+            },
+    ) { content() }
+}
+
+/** How far the card will give when pulled the wrong way. */
+private const val RubberBandPx = 24f
 
 @Composable
 private fun TimerCard(
@@ -399,6 +489,50 @@ private fun ChargePill(
     }
 }
 
+/**
+ * A call in progress, and for how long.
+ *
+ * Ends, not centred — the middle of the pill belongs to the camera. Showing the
+ * caller's name was tried and abandoned: it only fits by centring the content or
+ * spanning the strip, and either way the lens punches a hole through the name for
+ * the entire length of the call. The name is one tap away on the real call
+ * screen; the thing worth having at a glance is that a call is live and how long
+ * it has been running.
+ *
+ * There is no expanded counterpart on purpose. Anything the island could offer
+ * mid-call, the call screen does better, so tapping goes there.
+ */
+@Composable
+private fun CallPill(
+    c: CallInfo,
+    tick: Long,
+    cutout: Rect?,
+    statusBarPx: Int,
+    quarterTurns: Int,
+    onTap: () -> Unit,
+) {
+    PillFrame(cutout, statusBarPx, quarterTurns, onTap) {
+        AppIcon(c.pkg, size = 20.dp)
+        Text(
+            text = formatElapsed(c.elapsedMs(nowOf(tick))),
+            color = CallGreen,
+            style = MaterialTheme.typography.titleMedium,
+        )
+    }
+}
+
+/**
+ * Counts UP. [formatRemaining] rounds up by a second so a countdown never shows
+ * a value it has not reached yet; doing that here would start every call at 0:01.
+ */
+private fun formatElapsed(ms: Long): String {
+    val total = ms / 1000
+    val h = total / 3600
+    val m = (total % 3600) / 60
+    val s = total % 60
+    return if (h > 0) "%d:%02d:%02d".format(h, m, s) else "%d:%02d".format(m, s)
+}
+
 @Composable
 private fun BatteryBar(percent: Int) {
     Box(
@@ -472,10 +606,18 @@ private fun TorchCard(t: TorchInfo, onLevel: (Int) -> Unit, onOff: () -> Unit) {
 }
 
 @Composable
-private fun ExpandedCard(n: IslandNotif, onDismiss: () -> Unit, onOpen: () -> Unit) {
+private fun ExpandedCard(
+    n: IslandNotif,
+    onDismiss: () -> Unit,
+    onOpen: () -> Unit,
+    onReplyFocus: () -> Unit,
+) {
     val context = LocalContext.current
     var reply by remember { mutableStateOf("") }
     var sent by remember { mutableStateOf(false) }
+    // The window is non-focusable until this flips, so the real text field
+    // cannot exist yet — see the stub below.
+    var typing by remember { mutableStateOf(false) }
     val replyAction = n.replyAction
 
     Column(
@@ -484,6 +626,9 @@ private fun ExpandedCard(n: IslandNotif, onDismiss: () -> Unit, onOpen: () -> Un
             .fillMaxWidth()
             .background(IslandBlack, CardShape)
             .animateContentSize()
+            // Tap anywhere on the card opens the app at that message, the way
+            // the stock banner does. Swipe up is the only way to dismiss.
+            .clickable(onClick = onOpen)
             .padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -502,20 +647,41 @@ private fun ExpandedCard(n: IslandNotif, onDismiss: () -> Unit, onOpen: () -> Un
             text = n.bigText.toString(),
             color = Color(0xFFD0D0D0),
             style = MaterialTheme.typography.bodyMedium,
-            modifier = Modifier.clickable(onClick = onOpen),
         )
 
         if (replyAction != null && !sent) {
-            OutlinedTextField(
-                value = reply,
-                onValueChange = { reply = it },
-                modifier = Modifier.fillMaxWidth(),
-                placeholder = { Text("Reply…", color = Color(0xFF808080)) },
-            )
+            if (!typing) {
+                // A stub, not a text field. The island's window is deliberately
+                // non-focusable so a peek never steals the keyboard out of the
+                // app underneath — and a field in a non-focusable window can
+                // never be focused anyway. Tapping here is what buys the focus.
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0x1AFFFFFF), RoundedCornerShape(12.dp))
+                        .clickable { typing = true; onReplyFocus() }
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                ) {
+                    Text("Reply…", color = Color(0xFF808080),
+                        style = MaterialTheme.typography.bodyMedium)
+                }
+            } else {
+                val requester = remember { FocusRequester() }
+                // The window flag was already updated by onReplyFocus(), so by
+                // the time this runs there is a focusable window for the IME to
+                // attach to. Requesting before that silently does nothing.
+                LaunchedEffect(Unit) { runCatching { requester.requestFocus() } }
+                OutlinedTextField(
+                    value = reply,
+                    onValueChange = { reply = it },
+                    modifier = Modifier.fillMaxWidth().focusRequester(requester),
+                    placeholder = { Text("Reply…", color = Color(0xFF808080)) },
+                )
+            }
         }
 
         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            if (replyAction != null && !sent) {
+            if (replyAction != null && !sent && typing) {
                 TextButton(onClick = {
                     val remoteInput = replyAction.remoteInputs!!.first()
                     val results = Bundle().apply { putCharSequence(remoteInput.resultKey, reply) }
