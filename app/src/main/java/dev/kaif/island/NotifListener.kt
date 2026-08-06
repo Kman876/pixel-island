@@ -34,16 +34,13 @@ class NotifListener : NotificationListenerService() {
         // Framework noise (ANR dialogs, "running in background", ranker groups)
         if (sbn.packageName == "android" || sbn.packageName == "com.android.systemui") return
 
-        // A live call outranks everything, and like a countdown it is a state
-        // rather than an event — so it must never reach the transient peek queue.
+        // A call outranks everything, ringing or connected, and like a countdown
+        // it is a state rather than an event — so it must never reach the
+        // transient peek queue, which would time it out mid-ring.
         CallInfo.from(sbn)?.let { IslandBus.postCall(it); return }
 
-        // A call notification that produced no CallInfo is ringing or screening.
-        // Return rather than falling through: otherwise it lands in the generic
-        // peek queue and the island throws up a notification card next to the
-        // dialer's own full-screen UI, which is the duplicate noise that keeping
-        // out of ringing was meant to avoid.
-        if (sbn.notification.category == android.app.Notification.CATEGORY_CALL) return
+        // Any other CATEGORY_CALL notification (a missed-call summary, say) is an
+        // ordinary notification and falls through.
 
         // Countdowns go to the timer track, never the transient peek queue —
         // otherwise every timer update would also fire a notification pill.

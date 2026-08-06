@@ -12,6 +12,8 @@ Built and tested on a Pixel 7 Pro (Android 17). Personal, sideloaded — see
 | Track | Behaviour |
 |---|---|
 | Call | Live call duration, counting up. Outranks everything. Tap to open the call screen. |
+| Charging | The cable went in, and the level it went in at. A peek, not an ongoing track. |
+| Low battery | Fires once on the way down through 20%, again through 10%. Silent while plugged in, and rearmed once the level climbs back above 20%. A peek, like charging. |
 | Notification | Auto-expands so it can be read, then hands back. Inline reply supported. |
 | Timer | Live countdown mirrored from the Clock app. Dominant over music. |
 | Music | Source app's icon + play state; expand for transport controls. |

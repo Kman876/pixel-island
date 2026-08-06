@@ -8,14 +8,20 @@ import android.view.Surface
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -32,6 +38,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.wrapContentSize
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.pager.HorizontalPager
@@ -86,7 +93,15 @@ private val PillShape = RoundedCornerShape(percent = 50)
 private val CardShape = RoundedCornerShape(28.dp)
 private val IslandBlack = Color(0xFF0A0A0A)
 private val ChargeGreen = Color(0xFF30D158)
+
+/**
+ * The one place this system breaks from its accent, to carry a system-level
+ * warning. Deliberately NOT [DeclineRed]: that one is a button tint, this is the
+ * design's own #ef4444 and the two should not drift into each other.
+ */
+private val LowBatteryRed = Color(0xFFEF4444)
 private val CallGreen = Color(0xFF4CD964)
+private val DeclineRed = Color(0xFFFF6B6B)
 
 /** Must match IslandService.TAP_LIP_DP so window and content are the same size. */
 private val TapLipDp = 34.dp
@@ -109,6 +124,7 @@ fun IslandContent(
     media: State<MediaInfo?>,
     torch: State<TorchInfo?>,
     charge: State<ChargeInfo?>,
+    lowBattery: State<LowBatteryInfo?>,
     call: State<CallInfo?>,
     rotation: State<Int>,
     onTorchLevel: (Int) -> Unit,
@@ -118,6 +134,8 @@ fun IslandContent(
     onDismiss: () -> Unit,
     onOpen: () -> Unit,
     onReplyFocus: () -> Unit,
+    onAnswer: () -> Unit,
+    onDecline: () -> Unit,
 ) {
     if (mode.value == IslandMode.HIDDEN) return
 
@@ -149,10 +167,17 @@ fun IslandContent(
                 Track.CHARGE -> charge.value?.let {
                     ChargePill(it, cutout.value, statusBarPx.value, quarterTurns, onTapPill)
                 }
+                Track.LOW_BATTERY -> lowBattery.value?.let {
+                    LowBatteryPill(it, cutout.value, statusBarPx.value, quarterTurns, onTapPill)
+                }
                 Track.CALL -> call.value?.let {
                     CallPill(it, tick.value, cutout.value, statusBarPx.value, quarterTurns, onTapPill)
                 }
             }
+        } else if (call.value?.incoming == true) {
+            // Ringing outranks the pager and the notification card both. No swipe
+            // wrapper: a ringing call is not something to flick away by accident.
+            IncomingCallCard(call.value!!, onAnswer, onDecline)
         } else {
             ExpandedPager(
                 onCollapse = onCollapse,
@@ -247,6 +272,7 @@ private fun ExpandedPager(
                     Track.TORCH -> torch?.let { TorchCard(it, onTorchLevel, onTorchOff) }
                     // Transient: never a page of the pager
                     Track.CHARGE -> Unit
+                    Track.LOW_BATTERY -> Unit
                     Track.NOTIF -> Unit
                     // The call track has no expanded form at all — tapping it
                     // opens the real call screen instead.
@@ -405,6 +431,13 @@ private fun PillFrame(
      * where the system clock and battery draw — content there would collide.
      */
     centred: Boolean = false,
+    /**
+     * Size the black shape to its content instead of the strip. The WINDOW is
+     * still full width either way — this only decides how much of it the lozenge
+     * paints, which is what makes a short alert read as its own object rather
+     * than a bar across the phone.
+     */
+    wrapWidth: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     val density = LocalDensity.current
@@ -447,7 +480,7 @@ private fun PillFrame(
         } else {
             Row(
                 modifier = Modifier
-                    .fillMaxWidth()
+                    .then(if (wrapWidth) Modifier.wrapContentWidth() else Modifier.fillMaxWidth())
                     .height(thickness)
                     .background(IslandBlack, PillShape)
                     .padding(horizontal = 16.dp),
@@ -486,6 +519,202 @@ private fun ChargePill(
         )
         Spacer(Modifier.width(8.dp))
         BatteryBar(c.percent)
+    }
+}
+
+/**
+ * The battery is running out.
+ *
+ * A narrow lozenge sized to its own content rather than the strip: unlike the
+ * charging pill this is not trying to leave the ends free for the system clock and
+ * battery, it is trying to read as one object. Two seconds of straddling the lens
+ * is the price, and for a transient that is affordable — the same trade the charge
+ * pill makes in the other direction.
+ *
+ * Red throughout on the glyph and the number, per the design: this is the one place
+ * the island breaks from its accent, because a system-level warning should not look
+ * like everything else. "Low Battery" itself stays white so the warning reads as
+ * information rather than an error.
+ */
+@Composable
+private fun LowBatteryPill(
+    b: LowBatteryInfo,
+    cutout: Rect?,
+    statusBarPx: Int,
+    quarterTurns: Int,
+    onTap: () -> Unit,
+) {
+    PillFrame(cutout, statusBarPx, quarterTurns, onTap, centred = true, wrapWidth = true) {
+        // Staggered, so the alert assembles rather than appearing all at once —
+        // motion is what makes a 2s peek register as an event.
+        StaggeredIn(120) {
+            BatteryGlyph(b.percent, LowBatteryRed, pulsing = true)
+        }
+        Spacer(Modifier.width(6.dp))
+        StaggeredIn(240) {
+            Text(
+                "${b.percent}%",
+                color = LowBatteryRed,
+                style = MaterialTheme.typography.titleMedium,
+            )
+        }
+        Spacer(Modifier.width(12.dp))
+        StaggeredIn(320) {
+            Box(
+                modifier = Modifier
+                    .size(width = 1.dp, height = 24.dp)
+                    .background(Color(0x24FFFFFF)),
+            )
+        }
+        Spacer(Modifier.width(12.dp))
+        StaggeredIn(400) {
+            Text(
+                "Low Battery",
+                color = Color.White,
+                style = MaterialTheme.typography.titleMedium,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+/** Fade and rise, [delayMs] after the pill appears. The design's `di-in`. */
+@Composable
+private fun StaggeredIn(delayMs: Int, content: @Composable () -> Unit) {
+    val progress = remember { Animatable(0f) }
+    LaunchedEffect(Unit) {
+        progress.animateTo(
+            targetValue = 1f,
+            animationSpec = tween(durationMillis = 520, delayMillis = delayMs),
+        )
+    }
+    Box(
+        modifier = Modifier.graphicsLayer {
+            alpha = progress.value
+            // 4px up, matching the mock. Scale is left out: at this size it reads
+            // as a wobble rather than an entrance.
+            translationY = (1f - progress.value) * 4.dp.toPx()
+        },
+    ) { content() }
+}
+
+/**
+ * An outlined battery with a nub, tinted by the caller.
+ *
+ * Separate from [BatteryBar] on purpose. That one is a solid fill on a translucent
+ * track, which reads as a meter — right for "charging, here's how far along". This
+ * is the phone's own battery iconography, which is what a warning has to look like
+ * to be recognised as one.
+ */
+@Composable
+private fun BatteryGlyph(percent: Int, tint: Color, pulsing: Boolean = false) {
+    val alpha = if (!pulsing) 1f else {
+        val transition = rememberInfiniteTransition(label = "lowBatteryPulse")
+        transition.animateFloat(
+            initialValue = 1f,
+            targetValue = 0.45f,
+            animationSpec = infiniteRepeatable(tween(1200), RepeatMode.Reverse),
+            label = "lowBatteryPulseAlpha",
+        ).value
+    }
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.graphicsLayer { this.alpha = alpha },
+    ) {
+        Box(
+            modifier = Modifier
+                .size(width = 24.dp, height = 12.dp)
+                .border(1.6.dp, tint, RoundedCornerShape(3.dp))
+                .padding(1.5.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .fillMaxWidth(percent.coerceIn(0, 100) / 100f)
+                    .background(tint, RoundedCornerShape(1.5.dp)),
+            )
+        }
+        Spacer(Modifier.width(1.dp))
+        Box(
+            modifier = Modifier
+                .size(width = 2.dp, height = 5.dp)
+                .background(tint, RoundedCornerShape(topEnd = 1.5.dp, bottomEnd = 1.5.dp)),
+        )
+    }
+}
+
+/**
+ * An incoming call: who, Answer, Decline.
+ *
+ * Both buttons fire the call app's own PendingIntents, so the island never
+ * answers anything itself — the same discipline as the timer firing Clock's own
+ * actions. Deliberately has no dismiss gesture and no timeout: a peek times out
+ * because a message can wait, a ringing phone can't.
+ *
+ * This exists because qa/make-permanent.sh turns off heads-up notifications, so
+ * without it an incoming call on an unlocked phone shows nothing whatsoever.
+ */
+@Composable
+private fun IncomingCallCard(c: CallInfo, onAnswer: () -> Unit, onDecline: () -> Unit) {
+    Column(
+        modifier = Modifier
+            .padding(top = 6.dp)
+            .fillMaxWidth()
+            .background(IslandBlack, CardShape)
+            .padding(20.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            AppIcon(c.pkg, size = 28.dp)
+            Column {
+                Text(
+                    text = c.caller.toString(),
+                    color = Color.White,
+                    style = MaterialTheme.typography.titleMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "Incoming call",
+                    color = Color(0xFFB0B0B0),
+                    style = MaterialTheme.typography.labelMedium,
+                )
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            // Decline first and Answer last, matching where the thumb expects
+            // them from every other call UI on the phone.
+            if (c.decline != null) {
+                CallButton("Decline", DeclineRed, Modifier.weight(1f), onDecline)
+            }
+            if (c.answer != null) {
+                CallButton("Answer", CallGreen, Modifier.weight(1f), onAnswer)
+            }
+        }
+    }
+}
+
+@Composable
+private fun CallButton(
+    label: String,
+    tint: Color,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = modifier
+            .background(tint, RoundedCornerShape(22.dp))
+            .clickable(onClick = onClick)
+            .padding(vertical = 14.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(label, color = Color.Black, style = MaterialTheme.typography.titleSmall)
     }
 }
 

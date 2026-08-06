@@ -38,4 +38,8 @@ dependencies {
     implementation("androidx.savedstate:savedstate-ktx:1.3.0")
     implementation("androidx.core:core-ktx:1.16.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
+    // Shell privilege without root or a PC: the only way a sideloaded app can
+    // reach DISABLE_NOTIFICATION_ICONS, since STATUS_BAR is signature-level.
+    implementation("dev.rikka.shizuku:api:13.1.5")
+    implementation("dev.rikka.shizuku:provider:13.1.5")
 }

@@ -28,12 +28,13 @@ import androidx.compose.ui.platform.ComposeView
 import androidx.lifecycle.setViewTreeLifecycleOwner
 import androidx.lifecycle.setViewTreeViewModelStoreOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
+import rikka.shizuku.Shizuku
 
 /** How the island is shown. WHAT it shows is decided by track priority. */
 enum class IslandMode { HIDDEN, COLLAPSED, EXPANDED }
 
 /** Which track owns the collapsed pill. Call outranks all; timer outranks torch outranks media. */
-enum class Track { CALL, CHARGE, NOTIF, TIMER, TORCH, MEDIA }
+enum class Track { CALL, CHARGE, LOW_BATTERY, NOTIF, TIMER, TORCH, MEDIA }
 
 /**
  * Owns the overlay window. Invisible-when-idle is literal: in HIDDEN there is
@@ -54,6 +55,35 @@ class IslandService : Service() {
     private val uiTrack = mutableStateOf(Track.NOTIF)
     private val timer = mutableStateOf<TimerInfo?>(null)
     private val call = mutableStateOf<CallInfo?>(null)
+    private var callWatcher: CallWatcher? = null
+    /** Survives the ringing notification being removed on answer. */
+    private var lastCaller: CallInfo? = null
+    private var inCallAudio = false
+
+    /**
+     * Audio mode is the only reliable "this call is connected" signal — see
+     * [CallWatcher]. On connect, promote whatever the ringing notification told
+     * us into a connected call and start the clock from now; the app's own
+     * notification is gone by then and cannot be asked.
+     */
+    private fun onCallAudio(connected: Boolean) {
+        inCallAudio = connected
+        if (connected) {
+            call.value = connectedFromLastCaller() ?: call.value
+            startTickingIfNeeded()
+        } else {
+            // Audio dropped: the call is over, whatever the shade still shows.
+            call.value = null
+            lastCaller = null
+            if (!needsTicking()) stopTicking()
+        }
+        reconcile()
+    }
+
+    private fun connectedFromLastCaller(): CallInfo? = lastCaller?.let {
+        if (it.incoming) it.copy(incoming = false, startedAt = System.currentTimeMillis())
+        else it
+    }
     private val tick = mutableStateOf(0L)
     private val initialPage = mutableStateOf(0)
     private val cutout = mutableStateOf<Rect?>(null)
@@ -87,13 +117,27 @@ class IslandService : Service() {
     // Transient, like a notification: announces the cable going in, then leaves
     private val charge = mutableStateOf<ChargeInfo?>(null)
     private var chargeWatcher: ChargeWatcher? = null
+    // Transient in the same way, in the other direction: the battery running out
+    private val lowBattery = mutableStateOf<LowBatteryInfo?>(null)
+    private var lowBatteryWatcher: LowBatteryWatcher? = null
 
     // Expanded times out to the pill, not to nothing, while a track is ongoing
     private val retract = Runnable { collapse() }
 
+    /**
+     * Screen came on, or the phone was unlocked. Flush the queue AND reconcile.
+     *
+     * It used to be `if (HIDDEN) showNext() else reconcile()`, which quietly lost
+     * every ongoing track: showNext() returns immediately when the queue is empty
+     * and nothing then reconciled, so a call, timer or music that started while
+     * the screen was off never appeared when it came back. The call track hit
+     * this every time, because the proximity sensor blanks the screen the moment
+     * the phone goes to your ear.
+     */
     private val unlockReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            if (mode == IslandMode.HIDDEN) showNext() else reconcile()
+            showNext()
+            if (mode == IslandMode.HIDDEN) reconcile()
         }
     }
 
@@ -116,11 +160,25 @@ class IslandService : Service() {
         }
         IslandBus.callSink = { c ->
             handler.post {
-                call.value = c
+                // Remember who is calling even after the notification goes. On
+                // answer, the ringing notification is removed and many apps post
+                // nothing recognisable in its place, so this is the only thing
+                // left to name the connected call with.
+                if (c != null) lastCaller = c
+                call.value = when {
+                    c != null -> c
+                    // Notification gone but audio still says connected: the call
+                    // is very much alive. Keep it, as a connected call.
+                    inCallAudio -> connectedFromLastCaller()
+                    else -> null
+                }
                 if (!needsTicking()) stopTicking()
                 reconcile()
             }
         }
+        callWatcher = CallWatcher(this) { connected ->
+            handler.post { onCallAudio(connected) }
+        }.also { it.start() }
         mediaWatcher = MediaWatcher(this) { info ->
             handler.post { media.value = info; reconcile() }
         }.also { it.start() }
@@ -133,6 +191,30 @@ class IslandService : Service() {
         chargeWatcher = ChargeWatcher(this) { info ->
             handler.post { showCharging(info) }
         }.also { it.start() }
+        lowBatteryWatcher = LowBatteryWatcher(this) { info ->
+            handler.post { showLowBattery(info) }
+        }.also { it.start() }
+        hideStatusBarIcons()
+    }
+
+    /**
+     * Clear the notification icons out of the strip, if Shizuku is up.
+     *
+     * The listener is the point of this, not the immediate attempt: the flag dies
+     * on every reboot, and on an unrooted phone Shizuku has to be restarted by
+     * hand afterwards. Re-applying the moment its binder appears reduces the
+     * whole routine to "open Shizuku" — no cable, nothing else to remember.
+     */
+    private fun hideStatusBarIcons() {
+        runCatching { StatusBarHider.apply() }
+        runCatching { Shizuku.addBinderReceivedListenerSticky(shizukuListener) }
+    }
+
+    private val shizukuListener = Shizuku.OnBinderReceivedListener {
+        handler.post {
+            Log.i(TAG, "Shizuku available — re-applying status bar flag")
+            runCatching { StatusBarHider.apply() }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int) = START_STICKY
@@ -173,6 +255,9 @@ class IslandService : Service() {
         mediaWatcher?.stop()
         torchWatcher?.stop()
         chargeWatcher?.stop()
+        lowBatteryWatcher?.stop()
+        callWatcher?.stop()
+        runCatching { Shizuku.removeBinderReceivedListener(shizukuListener) }
         getSystemService(DisplayManager::class.java)
             ?.unregisterDisplayListener(displayListener)
         IslandBus.sink = null
@@ -198,6 +283,10 @@ class IslandService : Service() {
         // the conversation you are currently in.
         call.value != null -> Track.CALL
         charge.value != null -> Track.CHARGE
+        // Below CHARGE deliberately. The watcher already goes quiet while the
+        // cable is in, so the two can't both be live — this only makes it explicit
+        // that a battery filling up outranks one that was empty a moment ago.
+        lowBattery.value != null -> Track.LOW_BATTERY
         current.value != null -> Track.NOTIF
         timer.value != null -> Track.TIMER
         torch.value != null -> Track.TORCH
@@ -213,6 +302,11 @@ class IslandService : Service() {
     }
 
     private fun enqueue(n: IslandNotif) {
+        // While a call is connected, the calling app's own ongoing notification
+        // IS the call, not news about it. Telegram posts a plain foreground
+        // service notification once answered, and without this the island peeks
+        // it on top of the very call pill it belongs to.
+        if (inCallAudio && n.pkg == lastCaller?.pkg) return
         if (current.value?.key == n.key && mode != IslandMode.HIDDEN) {
             current.value = n
             return
@@ -259,7 +353,41 @@ class IslandService : Service() {
         handler.postDelayed(retract, peekMs())
     }
 
+    /**
+     * The battery crossed a threshold on its way down. A peek, exactly like
+     * [showCharging]: it says its piece and gets out of the way.
+     */
+    private fun showLowBattery(info: LowBatteryInfo) {
+        if (gated()) return
+        Log.i(TAG, "showLowBattery(${info.percent}%)")
+        lowBattery.value = info
+        mode = IslandMode.COLLAPSED
+        uiMode.value = mode
+        uiTrack.value = Track.LOW_BATTERY
+        addWindow(chargeParams())
+        handler.removeCallbacks(retract)
+        handler.postDelayed(retract, peekMs())
+    }
+
+    /** A ringing call is the one collapsed track that must open as a card. */
+    private fun isRinging() = call.value?.incoming == true && call.value?.actionable == true
+
+    /**
+     * Ringing: show Answer/Decline outright and DON'T arm the retract timer. A
+     * peek times out because a message can wait; a ringing phone cannot, and the
+     * card has to still be there when the user looks down at it.
+     */
+    private fun showIncomingCall() {
+        Log.i(TAG, "showIncomingCall(${call.value?.pkg})")
+        mode = IslandMode.EXPANDED
+        uiMode.value = mode
+        uiTrack.value = Track.CALL
+        handler.removeCallbacks(retract)
+        addWindow(expandedParams())
+    }
+
     private fun showCollapsed(track: Track) {
+        if (track == Track.CALL && isRinging()) { showIncomingCall(); return }
         Log.i(TAG, "showCollapsed($track) from mode=$mode")
         mode = IslandMode.COLLAPSED
         uiMode.value = mode
@@ -273,7 +401,11 @@ class IslandService : Service() {
         // survives that because it is a two-second transient; a call pill is on
         // screen for the whole call, so it takes the narrow geometry and lets its
         // content straddle the cutout instead.
-        addWindow(if (track == Track.CHARGE) chargeParams() else collapsedParams())
+        // LOW_BATTERY shares the wide window for the opposite reason to CHARGE: its
+        // pill is content-sized, and the wide window is simply what gives that
+        // content room to be as long as it needs without clipping.
+        val wide = track == Track.CHARGE || track == Track.LOW_BATTERY
+        addWindow(if (wide) chargeParams() else collapsedParams())
         startTickingIfNeeded()
     }
 
@@ -297,6 +429,7 @@ class IslandService : Service() {
         handler.removeCallbacks(retract)
         current.value = null
         charge.value = null
+        lowBattery.value = null
         val track = collapsedTrack()
         if (track == null) { hide(); return }
         showCollapsed(track)
@@ -306,6 +439,7 @@ class IslandService : Service() {
         Log.i(TAG, "hide(), mode=$mode")
         handler.removeCallbacks(retract)
         charge.value = null
+        lowBattery.value = null
         stopTicking()
         removeWindow()
         mode = IslandMode.HIDDEN
@@ -322,6 +456,13 @@ class IslandService : Service() {
             track == null && mode != IslandMode.HIDDEN -> hide()
             track == null -> Unit
             mode == IslandMode.HIDDEN -> showCollapsed(track)
+            // A ringing call owns the expanded card until it is answered or gone.
+            // Without this the next clause hides it, because CALL is deliberately
+            // not one of ongoingTracks() — it is never a page of the pager.
+            track == Track.CALL && isRinging() ->
+                if (mode != IslandMode.EXPANDED) showIncomingCall() else Unit
+            // Answered: the card has served its purpose, hand over to the pill.
+            track == Track.CALL && mode == IslandMode.EXPANDED -> showCollapsed(track)
             // Ongoing track vanished while expanded — fall back or close
             mode == IslandMode.EXPANDED && ongoingTracks().isEmpty() -> hide()
             mode == IslandMode.COLLAPSED && uiTrack.value != track -> showCollapsed(track)
@@ -374,7 +515,11 @@ class IslandService : Service() {
             context = this,
             onTap = {
                 when {
-                    // The call track has no expanded form — there is nothing the
+                    // Ringing: Compose owns Answer and Decline, so the catcher
+                    // must keep its hands off — otherwise a tap aimed at a button
+                    // opens the dialer instead of pressing it.
+                    isRinging() -> Unit
+                    // A CONNECTED call has no expanded form — there is nothing the
                     // island should offer that the real call screen doesn't do
                     // better. Tapping goes there instead.
                     call.value != null -> launch(call.value?.contentIntent)
@@ -429,12 +574,23 @@ class IslandService : Service() {
                     media = media,
                     torch = torch,
                     charge = charge,
+                    lowBattery = lowBattery,
                     call = call,
                     rotation = displayRotation,
                     onTorchLevel = { lvl -> torchWatcher?.setLevel(lvl) },
                     onTorchOff = { torchWatcher?.turnOff() },
                     onTapPill = {
                         if (call.value != null) launch(call.value?.contentIntent) else expand()
+                    },
+                    // Fire the call app's OWN intents. The island never answers a
+                    // call itself, the same way it never owns a timer.
+                    onAnswer = {
+                        Log.i(TAG, "call: answer ${call.value?.pkg}")
+                        launch(call.value?.answer)
+                    },
+                    onDecline = {
+                        Log.i(TAG, "call: decline ${call.value?.pkg}")
+                        launch(call.value?.decline)
                     },
                     onCollapse = { collapse() },
                     onDismiss = { hide() },

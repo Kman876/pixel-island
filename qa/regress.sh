@@ -71,18 +71,23 @@ check "connected call claims the pill" 'showCollapsed\(CALL\)'
 sh am stopservice -n dev.kaif.cannon/.CallService >/dev/null 2>&1
 sleep 2
 
-# Ringing belongs to the dialer's full-screen UI. The island must produce NOTHING
-# for it -- not a call pill, and not a notification peek either, which is exactly
-# how it leaked the first time.
-echo "== ringing call is ignored =="
+# An incoming call MUST show Answer/Decline. make-permanent.sh turns off heads-up
+# notifications, so if the island shows nothing here an incoming call on an
+# unlocked phone is completely invisible -- which is exactly what shipped once.
+echo "== incoming call offers Answer/Decline =="
 "$ADB" -s "$DEV" logcat -c
 sh am start-foreground-service -n dev.kaif.cannon/.CallService --ez incoming true >/dev/null 2>&1
-sleep 4
-if "$ADB" -s "$DEV" logcat -d | grep -qE 'showCollapsed\(CALL\)|showNext\(NOTIF\)'; then
-    echo "  FAIL  ringing call reached the island"
+check "ringing call opens the card" 'showIncomingCall'
+
+# The card must not be on the peek timer: a message can wait, a ringing phone
+# cannot. Anything under ~8s here means it is being retracted like a peek.
+echo "== ringing card does not time out =="
+sleep 9
+if "$ADB" -s "$DEV" logcat -d | grep -qE 'hide\(\)'; then
+    echo "  FAIL  ringing card was retracted"
     FAIL=$((FAIL+1))
 else
-    echo "  PASS  ringing call ignored"
+    echo "  PASS  ringing card still up after 9s"
 fi
 sh am stopservice -n dev.kaif.cannon/.CallService >/dev/null 2>&1
 sleep 2
@@ -95,6 +100,29 @@ sh dumpsys battery set ac 1 >/dev/null
 check "charge peek spans the strip" 'showCharging|showCollapsed\(CHARGE\)'
 # ALWAYS reset: a simulated battery state persists after the script exits and
 # the phone will not charge until it is cleared.
+sh dumpsys battery reset >/dev/null
+
+echo "== low battery =="
+"$ADB" -s "$DEV" logcat -c
+sh dumpsys battery unplug >/dev/null
+sh dumpsys battery set level 30 >/dev/null
+sleep 1
+sh dumpsys battery set level 20 >/dev/null
+check "20% crossing peeks" 'showLowBattery'
+
+# The latch is the whole design of the watcher: ACTION_BATTERY_CHANGED fires
+# constantly, so without it the alert re-fires for every broadcast while the
+# level sits on the threshold. Descending past it must stay silent.
+echo "== low battery does not repeat =="
+"$ADB" -s "$DEV" logcat -c
+sh dumpsys battery set level 19 >/dev/null
+sleep 3
+if "$ADB" -s "$DEV" logcat -d | grep -qE 'showLowBattery'; then
+    echo "  FAIL  low battery re-fired below the threshold"
+    FAIL=$((FAIL+1))
+else
+    echo "  PASS  latched after the first crossing"
+fi
 sh dumpsys battery reset >/dev/null
 
 echo "== landscape =="
